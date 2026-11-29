@@ -104,25 +104,40 @@ fn local_content_pack_path() -> Option<PathBuf> {
 
 const DOWNLOAD_CANCELLED: &str = "Translation download cancelled";
 
-fn install_translation_from_pack(
+/// Claims the download and takes a handle to the database under the state
+/// lock, then releases the lock before the long `SQLite` copy. Stopping
+/// transcription needs the same lock, so it never waits on an install.
+///
+/// After the claim, cancelling reports false: the install is committed to run
+/// and finishes with a definite result.
+async fn install_translation_from_pack(
     state: &State<'_, Mutex<AppState>>,
     pack_path: &std::path::Path,
     abbreviation: &str,
     download_id: u64,
 ) -> Result<Translation, String> {
-    let mut app_state = state.lock().map_err(|e| e.to_string())?;
-    if !app_state.translation_downloads.contains_key(&download_id) {
-        return Err(DOWNLOAD_CANCELLED.to_string());
-    }
-    let db = app_state
-        .bible_db
-        .as_ref()
-        .ok_or_else(|| "Bible database not loaded".to_string())?;
-    let result = db
-        .install_translation_from_db(pack_path, abbreviation)
-        .map_err(|e| e.to_string());
-    app_state.translation_downloads.remove(&download_id);
-    result
+    let db = {
+        let mut app_state = state.lock().map_err(|e| e.to_string())?;
+        if app_state
+            .translation_downloads
+            .remove(&download_id)
+            .is_none()
+        {
+            return Err(DOWNLOAD_CANCELLED.to_string());
+        }
+        app_state
+            .bible_db
+            .clone()
+            .ok_or_else(|| "Bible database not loaded".to_string())?
+    };
+    let pack_path = pack_path.to_path_buf();
+    let abbreviation = abbreviation.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.install_translation_from_db(&pack_path, &abbreviation)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn download_not_configured_error(abbreviation: &str) -> String {
@@ -255,6 +270,7 @@ async fn download_translation_inner(
         if let Some(pack_path) = local_content_pack_path() {
             emit_download_progress(app, download_id, &abbreviation, 1, Some(1));
             return install_translation_from_pack(state, &pack_path, &abbreviation, download_id)
+                .await
                 .map_err(|e| local_install_error(&abbreviation, e));
         }
     }
@@ -262,6 +278,7 @@ async fn download_translation_inner(
     let Some(manifest_url) = content_manifest_url() else {
         if let Some(pack_path) = local_content_pack_path() {
             return install_translation_from_pack(state, &pack_path, &abbreviation, download_id)
+                .await
                 .map_err(|e| {
                     if e == DOWNLOAD_CANCELLED {
                         e
@@ -349,7 +366,7 @@ async fn download_translation_inner(
     std::fs::write(&pack_path, bytes)
         .map_err(|e| format!("Failed to save downloaded {abbreviation} pack: {e}"))?;
 
-    install_translation_from_pack(state, &pack_path, &abbreviation, download_id)
+    install_translation_from_pack(state, &pack_path, &abbreviation, download_id).await
 }
 
 #[tauri::command]

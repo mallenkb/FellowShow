@@ -177,7 +177,12 @@ pub fn prepare(directory: &Path, seed: Option<&Path>) -> Result<PathBuf, SeedErr
     let exists = path.try_exists().map_err(io_error("inspect", &path))?;
     if exists {
         match validate(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                if let Some(seed) = seed {
+                    merge_catalog_if_seed_changed(&path, seed);
+                }
+                return Ok(path);
+            }
             Err(error @ SeedError::Invalid { .. }) => log::warn!("{error}"),
             Err(error) => return Err(error),
         }
@@ -200,6 +205,65 @@ pub fn prepare(directory: &Path, seed: Option<&Path>) -> Result<PathBuf, SeedErr
     sync_directory(directory)?;
     log::info!("Seeded writable Bible database at {}", path.display());
     Ok(path)
+}
+
+/// The seed version a working catalog last merged, kept beside it. An update
+/// ships a new seed file, so its size and modification time identify it.
+fn seed_version(seed: &Path) -> io::Result<String> {
+    let metadata = fs::metadata(seed)?;
+    let modified = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    Ok(format!("{}:{modified}", metadata.len()))
+}
+
+/// Merges the seed catalog only when the seed differs from the last one
+/// merged. A failed merge leaves the working catalog as it was and is retried
+/// on the next launch.
+fn merge_catalog_if_seed_changed(path: &Path, seed: &Path) {
+    let marker = sibling(path, ".catalog-version");
+    let version = match seed_version(seed) {
+        Ok(version) => version,
+        Err(error) => {
+            log::warn!("Could not read the Bible seed version: {error}");
+            return;
+        }
+    };
+    if fs::read_to_string(&marker).is_ok_and(|merged| merged == version) {
+        return;
+    }
+    match merge_new_catalog_entries(path, seed) {
+        Ok(added) => {
+            if added > 0 {
+                log::info!("Added {added} new Bible catalog entries");
+            }
+            if let Err(error) = fs::write(&marker, version) {
+                log::warn!("Could not record the Bible catalog version: {error}");
+            }
+        }
+        Err(error) => log::warn!("Could not merge the Bible catalog: {error}"),
+    }
+}
+
+/// Adds translations that a newer bundled seed lists and the working
+/// database does not, matched by abbreviation. Existing rows, their IDs and
+/// any downloaded verses stay untouched; new entries start as not downloaded.
+fn merge_new_catalog_entries(path: &Path, seed: &Path) -> rusqlite::Result<usize> {
+    let db = Connection::open(path)?;
+    db.execute("ATTACH DATABASE ?1 AS seed", [seed.to_string_lossy()])?;
+    let added = db.execute(
+        "INSERT INTO main.translations (abbreviation, title, language, license, is_copyrighted, is_downloaded)
+         SELECT s.abbreviation, s.title, s.language, s.license, s.is_copyrighted, 0
+         FROM seed.translations s
+         WHERE NOT EXISTS (
+             SELECT 1 FROM main.translations m
+             WHERE m.abbreviation = s.abbreviation COLLATE NOCASE
+         )",
+        [],
+    );
+    db.execute("DETACH DATABASE seed", [])?;
+    added
 }
 
 #[cfg(test)]
@@ -307,6 +371,48 @@ mod tests {
         catalog(&seed, false)?;
         prepare(dir.path(), Some(&seed))?;
         validate(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_adds_new_seed_translations_and_keeps_installed_ones() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fellowshow.db");
+        let seed = dir.path().join("seed.db");
+        catalog(&path, true)?;
+        catalog(&seed, false)?;
+        Connection::open(&seed)?.execute_batch(
+            "INSERT INTO translations (id, abbreviation, title, language, license, is_downloaded)
+             VALUES (7, 'ASV', 'American Standard', 'en', 'public domain', 0);",
+        )?;
+
+        assert_eq!(prepare(dir.path(), Some(&seed))?, path);
+        assert_eq!(prepare(dir.path(), Some(&seed))?, path);
+
+        let db = Connection::open(&path)?;
+        let rows: Vec<(i64, String, bool)> = db
+            .prepare("SELECT id, abbreviation, is_downloaded FROM translations ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            vec![(1, "KJV".into(), true), (2, "ASV".into(), false)]
+        );
+        let verses: i64 = db.query_row("SELECT COUNT(*) FROM verses", [], |row| row.get(0))?;
+        assert_eq!(verses, 1);
+        assert_eq!(
+            fs::read_to_string(sibling(&path, ".catalog-version"))?,
+            seed_version(&seed)?
+        );
+
+        // An unchanged seed is not merged again, even after the row is gone.
+        db.execute("DELETE FROM translations WHERE abbreviation = 'ASV'", [])?;
+        drop(db);
+        prepare(dir.path(), Some(&seed))?;
+        let count: i64 =
+            Connection::open(&path)?
+                .query_row("SELECT COUNT(*) FROM translations", [], |row| row.get(0))?;
+        assert_eq!(count, 1);
         Ok(())
     }
 }

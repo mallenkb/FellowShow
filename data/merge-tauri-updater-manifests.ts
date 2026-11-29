@@ -129,12 +129,48 @@ if (manifests.length === 0) {
   }
 }
 
-if (Object.keys(merged.platforms).length === 0) {
-  console.error("No platforms found in Tauri updater manifests")
+// A platform manifest can be missing while its signed bundle was uploaded.
+// Fill each missing platform from the signed artifacts.
+for (const [platform, artifact] of Object.entries(
+  await collectSignedArtifacts(inputDir)
+)) {
+  merged.platforms[platform] ??= artifact
+}
+
+// Every shipping platform must have an entry, or installed copies on the
+// missing platform would never see this update.
+const REQUIRED_PLATFORM_PREFIXES = ["darwin-", "windows-"]
+const missing = REQUIRED_PLATFORM_PREFIXES.filter(
+  (prefix) =>
+    !Object.keys(merged.platforms).some((platform) =>
+      platform.startsWith(prefix)
+    )
+)
+if (missing.length > 0) {
+  console.error(
+    `Updater manifest is missing required platforms: ${missing.join(", ")}`
+  )
   process.exit(1)
 }
 
 const outputDir = dirname(outputPath)
+
+// Each entry must point at a file that this release uploads.
+const absentAssets = Object.entries(merged.platforms).filter(
+  ([, artifact]) => !existsSync(join(outputDir, assetNameFromUrl(artifact.url)))
+)
+if (absentAssets.length > 0) {
+  console.error(
+    `Updater manifest points at files missing from ${outputDir}: ${absentAssets
+      .map(
+        ([platform, artifact]) =>
+          `${platform} -> ${assetNameFromUrl(artifact.url)}`
+      )
+      .join(", ")}`
+  )
+  process.exit(1)
+}
+
 if (!existsSync(outputDir)) mkdirSync(outputDir, { recursive: true })
 writeFileSync(
   join(outputDir, basename(outputPath)),

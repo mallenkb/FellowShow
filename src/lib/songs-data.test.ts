@@ -4,12 +4,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { CopSong } from "./cop-songs"
 
 const stored = new Map<string, unknown>()
+const failingKeys = new Set<string>()
 const save = vi.fn(() => Promise.resolve())
 
 vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(() =>
     Promise.resolve({
-      get: (key: string) => Promise.resolve(stored.get(key)),
+      get: (key: string) =>
+        failingKeys.has(key)
+          ? Promise.reject(new Error("read failed"))
+          : Promise.resolve(stored.get(key)),
       set: (key: string, value: unknown) => {
         stored.set(key, value)
         return Promise.resolve()
@@ -34,6 +38,7 @@ describe("song library storage", () => {
   beforeEach(() => {
     vi.resetModules()
     stored.clear()
+    failingKeys.clear()
     save.mockClear()
     localStorage.clear()
     vi.stubGlobal(
@@ -125,5 +130,27 @@ describe("song library storage", () => {
     await earlier
 
     expect((await loadAllSongs()).map((song) => song.id)).toContain(added.id)
+  })
+
+  it("keeps prior songs when a read fails before a save", async () => {
+    const { createCustomSong } = await import("./songs-data")
+    const first = await createCustomSong("First", "One")
+
+    failingKeys.add("customSongs")
+    await expect(createCustomSong("Second", "Two")).rejects.toThrow()
+    expect(stored.get("customSongs")).toEqual([first])
+
+    failingKeys.clear()
+    const second = await createCustomSong("Second", "Two")
+    expect(stored.get("customSongs")).toEqual([first, second])
+  })
+
+  it("keeps both songs when two saves start together", async () => {
+    const { createCustomSong } = await import("./songs-data")
+    const [a, b] = await Promise.all([
+      createCustomSong("A", "One"),
+      createCustomSong("B", "Two"),
+    ])
+    expect(stored.get("customSongs")).toEqual([a, b])
   })
 })

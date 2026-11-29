@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button"
 import { useSettingsDialogStore } from "@/lib/settings-dialog"
 import { useTutorialStore } from "@/stores/tutorial-store"
 import { GraduationCapIcon, KeyIcon } from "lucide-react"
+import { TranscriptDiagnostics } from "./transcript-diagnostics"
 
 export function HelpSection() {
   const closeSettings = useSettingsDialogStore((s) => s.closeSettings)
@@ -55,6 +56,8 @@ export function HelpSection() {
             </div>
           </div>
         </div>
+
+        <TranscriptDiagnostics />
       </div>
     </div>
   )

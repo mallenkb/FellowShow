@@ -321,16 +321,17 @@ async function displayMonitorIndexFor(
   return null
 }
 
+/** Opens the output's screen. Returns false when no screen is available. */
 export async function openDisplayOutput(
   output: BroadcastOutputConfig
-): Promise<void> {
+): Promise<boolean> {
   const store = useOutputRuntimeStore.getState()
   store.ensureRuntime(output)
   const runtime = runtimeFor(output.id) ?? createOutputRuntime(output)
   const monitorIndex = await displayMonitorIndexFor(output)
   if (monitorIndex === null) {
     store.updateRuntime(output.id, { isDisplayOpen: false })
-    return
+    return false
   }
   try {
     await invoke("open_broadcast_window", {
@@ -344,6 +345,7 @@ export async function openDisplayOutput(
     setTimeout(() => {
       useBroadcastStore.getState().syncBroadcastOutputFor(output.id)
     }, 150)
+    return true
   } catch (error) {
     console.error(`Failed to open display for ${output.name}`, error)
     store.updateRuntime(output.id, { isDisplayOpen: false })
@@ -430,20 +432,57 @@ export function switchOutputToDisplay(outputId: string): void {
   })
 }
 
-export async function stopOutput(output: BroadcastOutputConfig): Promise<void> {
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Stops NDI and closes the screen. Each transport is marked off only after
+ * the native side confirms it. Returns false, with a toast offering a retry,
+ * when either stop fails, so callers never discard an output that is still
+ * showing content.
+ */
+export async function stopOutput(
+  output: BroadcastOutputConfig
+): Promise<boolean> {
   const store = useOutputRuntimeStore.getState()
   const runtime = runtimeFor(output.id)
+  const failures: string[] = []
   if (output.outputType === "ndi" || runtime?.ndiActive) {
-    await invoke("stop_ndi", { outputId: output.id }).catch(() => {})
-    if (runtime) emitNdiConfig(output.id, false, runtime)
+    try {
+      await invoke("stop_ndi", { outputId: output.id })
+      store.updateRuntime(output.id, { ndiActive: false })
+      if (runtime) emitNdiConfig(output.id, false, runtime)
+    } catch (error) {
+      console.error(`Failed to stop NDI for ${output.name}`, error)
+      failures.push(`NDI: ${errorText(error)}`)
+    }
   }
-  await invoke("close_broadcast_window", { outputId: output.id }).catch(
-    () => {}
-  )
-  store.updateRuntime(output.id, { ndiActive: false, isDisplayOpen: false })
+  try {
+    await invoke("close_broadcast_window", { outputId: output.id })
+    store.updateRuntime(output.id, { isDisplayOpen: false })
+  } catch (error) {
+    console.error(`Failed to close the screen for ${output.name}`, error)
+    failures.push(`Screen: ${errorText(error)}`)
+  }
+  if (failures.length > 0) {
+    toast.error(`${output.name} may still be on`, {
+      description: failures.join(" "),
+      action: {
+        label: "Try again",
+        onClick: () => {
+          void stopOutput(output).catch((error: unknown) => {
+            console.error(`Failed to stop ${output.name}`, error)
+          })
+        },
+      },
+    })
+    return false
+  }
   if (output.content === "overlays") {
     useBroadcastStore.getState().setOverlayOutputLive(output.id, false)
   }
+  return true
 }
 
 /**
@@ -456,10 +495,7 @@ export async function setOutputEnabled(
   options?: { monitorCount?: number }
 ): Promise<boolean> {
   reconcileLiveOverlayOutputs()
-  if (!enabled) {
-    await stopOutput(output)
-    return true
-  }
+  if (!enabled) return stopOutput(output)
   if (output.outputType === "display") {
     if (options?.monitorCount === 0) {
       toast.error("No display detected", {
@@ -475,8 +511,7 @@ export async function setOutputEnabled(
       openBroadcastSettings(output.id)
       return false
     }
-    await openDisplayOutput(output)
-    return true
+    return openDisplayOutput(output)
   }
   await startNdiOutput(output)
   return true

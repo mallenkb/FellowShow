@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   endSermon,
   generateLiveSermonNotes,
@@ -6,7 +6,11 @@ import {
   pauseSermon,
   resumeSermon,
 } from "./sermon-actions"
-import { useSermonStore, flushSermonSessions } from "@/stores/sermon-store"
+import {
+  useSermonStore,
+  flushSermonSessions,
+  hydrateSermonSessions,
+} from "@/stores/sermon-store"
 import { useTranscriptStore } from "@/stores/transcript-store"
 import type { TranscriptSegment } from "@/types"
 import type { SermonNoteDraft } from "@/types/sermon"
@@ -27,7 +31,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mocks.invoke(...args),
 }))
 vi.mock("@tauri-apps/plugin-store", () => ({
-  load: () => Promise.resolve({ set: mocks.set, save: mocks.save }),
+  load: () =>
+    Promise.resolve({
+      get: () => Promise.resolve(undefined),
+      set: mocks.set,
+      save: mocks.save,
+    }),
 }))
 vi.mock("@/hooks/use-transcription", () => ({
   transcriptionActions: {
@@ -57,6 +66,11 @@ const texts = [
   "God calls people to believe.",
 ]
 const segments = texts.map(segment)
+
+// The app loads the archive at startup, and saves stay blocked until it does.
+beforeAll(async () => {
+  await hydrateSermonSessions()
+})
 
 beforeEach(() => {
   mocks.invoke.mockReset()
@@ -295,7 +309,16 @@ it("keeps a paused sermon and its capture intervals unchanged when resuming fail
   const saved = useSermonStore.getState().sessions[0]
   expect(await resumeSermon(id)).toBe(false)
   expect(useSermonStore.getState().activeSessionId).toBeNull()
-  expect(useSermonStore.getState().sessions[0]).toBe(saved)
+  // The loaded archive mirrors the detection list into the session, which
+  // turns an absent list into an empty one. Everything else is unchanged.
+  const after = useSermonStore.getState().sessions[0]
+  expect({ ...after, scriptureDetections: undefined }).toEqual({
+    ...saved,
+    scriptureDetections: undefined,
+  })
+  expect(after.scriptureDetections ?? []).toEqual(
+    saved.scriptureDetections ?? []
+  )
 })
 
 it("saves every earlier live sermon before starting a new one and leaves prepared sermons available", async () => {

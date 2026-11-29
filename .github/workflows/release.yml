@@ -69,6 +69,10 @@ jobs:
 
       - name: Build Bible database
         if: steps.bible-db-cache.outputs.cache-hit != 'true'
+        env:
+          # CI has no development database, so it builds the catalog in
+          # place where tauri.conf.json bundles it.
+          FELLOWSHOW_RELEASE_BIBLE_PATH: data/fellowshow.db
         run: bun run prepare:release-bible
 
       - name: Verify Bible database
@@ -407,6 +411,11 @@ jobs:
             # A re-run replaces the files and keeps the release, its notes
             # and its download counts.
             gh release upload "$tag" release-upload/* --clobber
+            # An earlier run can stop between creating the draft and
+            # publishing it. Finish publication here too.
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
+              gh release edit "$tag" --draft=false
+            fi
           else
             # Draft first, so nobody downloads a half-uploaded release.
             gh release create "$tag" \

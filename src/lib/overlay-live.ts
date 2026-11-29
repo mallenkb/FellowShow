@@ -38,12 +38,14 @@ export async function showOverlayPreviewOnLive(
       candidate.id === outputId && carriesGraphics(candidate, store.outputs)
   )
   if (!output) return false
-  store.commitStagedOverlays()
   const runtime = useOutputRuntimeStore.getState().byId[output.id]
   if (!isOutputOn(runtime)) {
+    // Commit graphics only after the output confirms it started, so a failed
+    // take leaves the previous live selection and Program untouched.
     const enabled = await setOutputEnabled(output, true)
     if (!enabled) return false
   }
+  useBroadcastStore.getState().commitStagedOverlays()
   useBroadcastStore.getState().setOverlayOutputLive(output.id, true)
   if (output.content === "overlays") return true
   // General shares its screen between graphics and Program.

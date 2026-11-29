@@ -104,6 +104,14 @@ const STORE_FILE = "sermon-sessions.json"
 const STORE_KEY = "sessions"
 let sermonStore: Store | null = null
 let hydrationPromise: Promise<void> | null = null
+const SERMON_SCHEMA_VERSION = 7
+// Writes stay blocked until a supported archive has loaded, so a failed or
+// newer-version read can never be overwritten by the empty in-memory list.
+let archiveWritable = false
+// While the archive is unwritable, sessions go to a separate recovery file
+// instead, so a close before the archive loads still keeps new sermons.
+const RECOVERY_FILE = "sermon-sessions-recovery.json"
+let recoveryStore: Store | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let pendingPersist: Promise<void> = Promise.resolve()
 let pendingSummaryRevision = 0
@@ -295,10 +303,56 @@ async function getStore() {
   return sermonStore
 }
 
+async function getRecoveryStore() {
+  recoveryStore ??= await load(RECOVERY_FILE, {
+    autoSave: false,
+    defaults: {},
+  })
+  return recoveryStore
+}
+
+async function persistRecovery(state: SermonState) {
+  if (state.sessions.length === 0) return
+  try {
+    const store = await getRecoveryStore()
+    await store.set("version", SERMON_SCHEMA_VERSION)
+    await store.set(STORE_KEY, state.sessions)
+    await store.save()
+  } catch (error) {
+    // Never block closing the app on the recovery copy.
+    console.warn("[sermon] Failed to save the recovery copy", error)
+  }
+}
+
+async function readRecoveredSessions(): Promise<SermonSession[]> {
+  try {
+    const store = await getRecoveryStore()
+    const version = await store.get<unknown>("version")
+    if (typeof version === "number" && version > SERMON_SCHEMA_VERSION)
+      return []
+    return sanitizeSessions(await store.get<unknown>(STORE_KEY)).map(
+      recoverSermon
+    )
+  } catch (error) {
+    console.warn("[sermon] Could not read the recovery copy", error)
+    return []
+  }
+}
+
+async function clearRecoveredSessions() {
+  const store = await getRecoveryStore()
+  await store.delete(STORE_KEY)
+  await store.save()
+}
+
 async function persist(state: SermonState) {
+  if (!archiveWritable) {
+    await persistRecovery(state)
+    return
+  }
   try {
     const store = await getStore()
-    await store.set("version", 7)
+    await store.set("version", SERMON_SCHEMA_VERSION)
     await store.set(STORE_KEY, state.sessions)
     await store.set("selectedSessionId", state.selectedSessionId)
     await store.set("pendingSummaryDocument", state.pendingSummaryDocument)
@@ -819,9 +873,27 @@ export function hydrateSermonSessions(): Promise<void> {
   hydrationPromise = (async () => {
     try {
       const store = await getStore()
+      const storedVersion = await store.get<unknown>("version")
+      const newerSchema =
+        typeof storedVersion === "number" &&
+        storedVersion > SERMON_SCHEMA_VERSION
       const sessions = sanitizeSessions(
         await store.get<unknown>(STORE_KEY)
       ).map(recoverSermon)
+      // Sessions created while an earlier read failed are kept alongside the
+      // archive instead of being dropped when it finally loads.
+      const unsaved = useSermonStore
+        .getState()
+        .sessions.filter(
+          (session) => !sessions.some((stored) => stored.id === session.id)
+        )
+      sessions.push(...unsaved)
+      // Sessions a previous run saved to the recovery copy because its
+      // archive never loaded.
+      const recovered = (await readRecoveredSessions()).filter(
+        (session) => !sessions.some((stored) => stored.id === session.id)
+      )
+      sessions.push(...recovered)
       const storedSelected = await store.get<string>("selectedSessionId")
       const storedPending = await store.get<unknown>("pendingSummaryDocument")
       const storedPendingTitle = await store.get<unknown>("pendingSummaryTitle")
@@ -835,15 +907,30 @@ export function hydrateSermonSessions(): Promise<void> {
         sessions.find((session) => session.id === storedSelected) ??
         sessions.at(-1) ??
         null
+      // A retried load can run while a sermon started after the failed read
+      // is still live. Keep that sermon active and out of recovery.
+      const current = useSermonStore.getState()
+      const activeSessionId = unsaved.some(
+        (session) => session.id === current.activeSessionId
+      )
+        ? current.activeSessionId
+        : null
       useSermonStore.setState({
         sessions,
-        activeSessionId: null,
+        activeSessionId,
         recoverySessionId:
           [...sessions]
             .reverse()
-            .find((session) => session.endedAt === null && !session.prepared)
-            ?.id ?? null,
-        selectedSessionId: selected?.id ?? null,
+            .find(
+              (session) =>
+                session.endedAt === null &&
+                !session.prepared &&
+                session.id !== activeSessionId
+            )?.id ?? null,
+        selectedSessionId:
+          unsaved.length > 0 && current.selectedSessionId
+            ? current.selectedSessionId
+            : (selected?.id ?? null),
         ...(pendingChanged
           ? {}
           : {
@@ -861,6 +948,14 @@ export function hydrateSermonSessions(): Promise<void> {
                   : "",
             }),
       })
+      if (newerSchema) {
+        useSermonStore.setState({
+          saveError:
+            "These sermons were saved by a newer version of FellowShow. They open read-only, and changes here will not be saved.",
+        })
+        return
+      }
+      archiveWritable = true
       useSermonStore.subscribe((state, previous) => {
         if (
           state.sessions === previous.sessions &&
@@ -907,7 +1002,14 @@ export function hydrateSermonSessions(): Promise<void> {
       })
       // A heartbeat bounds the interruption time even during a silent passage.
       setInterval(checkpointActiveSermon, 5_000)
-      if (
+      if (recovered.length > 0) {
+        void queuePersist(useSermonStore.getState())
+          .then(clearRecoveredSessions)
+          .catch((error: unknown) => {
+            console.warn("[sermon] Could not merge the recovery copy", error)
+          })
+      } else if (
+        unsaved.length > 0 ||
         pendingChanged ||
         pendingTitleChanged ||
         sessions.some((session) => session.interrupted)
@@ -917,12 +1019,21 @@ export function hydrateSermonSessions(): Promise<void> {
         })
     } catch (error) {
       console.warn("[sermon] Failed to load sermon sessions", error)
+      // Allow a later call to retry the read. Nothing is written meanwhile.
+      hydrationPromise = null
+      useSermonStore.setState({
+        saveError:
+          "Could not load saved sermons. New sermons are kept in a recovery copy until they load. Choose Retry save to try again.",
+      })
     }
   })()
   return hydrationPromise
 }
 
-export function flushSermonSessions(): Promise<void> {
+export async function flushSermonSessions(): Promise<void> {
+  // A failed startup read leaves the archive unwritable. Retry the read
+  // first; persist stays a no-op until a supported archive loads.
+  if (!archiveWritable) await hydrateSermonSessions()
   if (saveTimer) {
     clearTimeout(saveTimer)
     saveTimer = null
@@ -932,6 +1043,8 @@ export function flushSermonSessions(): Promise<void> {
 
 /** Remove one inactive session, restoring it if the save fails. */
 export async function removeSermonSession(id: string): Promise<void> {
+  if (!archiveWritable)
+    throw new Error("Saved sermons have not loaded, so nothing can be deleted.")
   const before = useSermonStore.getState()
   const index = before.sessions.findIndex((session) => session.id === id)
   const removed = before.sessions[index]

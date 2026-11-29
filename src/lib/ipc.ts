@@ -208,6 +208,7 @@ export interface Commands {
     number
   >
   stop_transcription: NoArgs<void>
+  set_transcript_diagnostics: WithArgs<{ minutes: number }, number>
   list_sermon_audio: WithArgs<
     { sermonId: string },
     Array<{ path: string; startedAt: number; durationMs: number }>

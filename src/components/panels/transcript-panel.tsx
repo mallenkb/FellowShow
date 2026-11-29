@@ -26,6 +26,7 @@ import { useTranscription } from "@/hooks/use-transcription"
 import { bibleActions } from "@/hooks/use-bible"
 import { toVerseRenderData } from "@/hooks/use-broadcast"
 import type { DetectionResult, ReadingAdvance, Verse } from "@/types"
+import { claimAutoTake } from "@/lib/auto-take-policy"
 import { bestSpokenScriptureMatch } from "@/lib/related-scriptures"
 import { directChapterQuote } from "@/lib/chapter-quote-detection"
 import {
@@ -399,7 +400,10 @@ export function TranscriptPanel({ isVisible = true }: { isVisible?: boolean }) {
       }
       bibleActions.selectVerse(verse)
       const broadcast = useBroadcastStore.getState()
-      if (useSermonStore.getState().activeSessionId) {
+      if (
+        useSermonStore.getState().activeSessionId &&
+        claimAutoTake(advance.confidence)
+      ) {
         broadcast.presentOnLive(
           toVerseRenderData(verse, activeTranslationAbbreviation()),
           "preview"

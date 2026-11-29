@@ -18,6 +18,7 @@ import { hydratePresentationDocuments } from "@/stores/presentation-store"
 import { hydrateSermonSessions } from "@/stores/sermon-store"
 import { hydrateReturnFeed } from "@/stores/return-feed-store"
 import { initRecordingSermonLink } from "@/lib/recording-sermon-link"
+import { retryPendingAudioCleanup } from "@/lib/sermon-audio-cleanup"
 import {
   initTranscriptPersistence,
   resetTranscriptSession,
@@ -61,6 +62,9 @@ if (isTauri()) {
     .then(() => {
       initProgramOutputAutostart()
       initRecordingSermonLink()
+      void retryPendingAudioCleanup().catch((error: unknown) => {
+        console.warn("[sermon-audio] Could not read pending cleanup", error)
+      })
       return Promise.all([initBiblePersistence(), initTranscriptPersistence()])
     })
     .catch((error) => {

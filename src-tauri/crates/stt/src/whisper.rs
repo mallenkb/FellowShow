@@ -366,7 +366,8 @@ impl SttProvider for WhisperProvider {
                     )]
                     let audio_duration_s = audio_i16.len() as f64 / 16_000.0;
                     log::info!(
-                    "[Whisper] Transcribed {audio_duration_s:.1}s audio in {elapsed:.1?}: \"{text}\""
+                    "[Whisper] Transcribed {audio_duration_s:.1}s audio in {elapsed:.1?} ({} chars)",
+                    text.len()
                 );
 
                     if text.is_empty() {

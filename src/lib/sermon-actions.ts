@@ -13,6 +13,7 @@ import {
 } from "@/stores/sermon-store"
 import { waitForStartup } from "@/lib/startup-ready"
 import { finalizeSermonWorkspace } from "@/lib/finalize-sermon-workspace"
+import { removeSessionAudio } from "@/lib/sermon-audio-cleanup"
 import { useTranscriptStore } from "@/stores/transcript-store"
 import { useDetectionStore } from "@/stores/detection-store"
 import type {
@@ -341,13 +342,7 @@ export function deleteSermon(sessionId: string): Promise<void> {
     useSermonStore.setState({ transition: "deleting" })
     try {
       await removeSermonSession(sessionId)
-      try {
-        await invoke("delete_sermon_audio", { sermonId: sessionId })
-      } catch (error) {
-        toast.error("Could not remove the session audio", {
-          description: String(error),
-        })
-      }
+      await removeSessionAudio(sessionId)
       // A different active sermon may share this live list, so leave it intact.
       if (!useSermonStore.getState().activeSessionId) {
         const transcript = useTranscriptStore.getState()

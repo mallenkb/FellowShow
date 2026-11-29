@@ -54,17 +54,31 @@ function getLibraryStore(): Promise<Store> {
   return libraryStore
 }
 
-/** Reads from the library file, ignoring files written by a newer version. */
+/**
+ * Reads from the library file. A missing key reads as undefined, and so does
+ * every key of a file written by a newer version. A failed read throws, so no
+ * caller can mistake it for an empty library and write over the real one.
+ */
 async function readLibraryValue(key: string): Promise<unknown> {
-  try {
-    const store = await getLibraryStore()
-    const version = await store.get<unknown>(VERSION_KEY)
-    if (typeof version === "number" && version > SONG_LIBRARY_VERSION) {
-      return undefined
-    }
-    return await store.get<unknown>(key)
-  } catch {
+  const store = await getLibraryStore()
+  const version = await store.get<unknown>(VERSION_KEY)
+  if (typeof version === "number" && version > SONG_LIBRARY_VERSION) {
     return undefined
+  }
+  return await store.get<unknown>(key)
+}
+
+// Every read-modify-write of the library runs one at a time, so two saves
+// cannot each read the old value and drop the other's change.
+let libraryQueue: Promise<unknown> = Promise.resolve()
+
+function serialized<A extends unknown[], R>(
+  operation: (...args: A) => Promise<R>
+): (...args: A) => Promise<R> {
+  return (...args: A) => {
+    const run = libraryQueue.then(() => operation(...args))
+    libraryQueue = run.catch(() => undefined)
+    return run
   }
 }
 
@@ -152,19 +166,19 @@ async function loadEasyWorshipSongs(): Promise<CopSong[]> {
   }
 }
 
-export async function saveEasyWorshipSongs(songs: CopSong[]): Promise<void> {
+async function saveEasyWorshipSongsUnlocked(songs: CopSong[]): Promise<void> {
   await writeLibraryValue(EASYWORSHIP_KEY, songs)
   localStorage.removeItem(LEGACY_EASYWORSHIP_STORAGE_KEY)
   await setVirtualCollectionEnabled("easyworship", true)
 }
 
 /** Deletes the imported EasyWorship library and the edits made to its songs. */
-export async function removeEasyWorshipSongs(): Promise<void> {
+async function removeEasyWorshipSongsUnlocked(): Promise<void> {
   const ids = new Set((await loadEasyWorshipSongs()).map((song) => song.id))
   const edits = await loadSongEdits()
   for (const id of ids) delete edits[id]
   await writeLibraryValue(SONG_EDITS_KEY, edits)
-  await saveEasyWorshipSongs([])
+  await saveEasyWorshipSongsUnlocked([])
 }
 
 function sanitizeSongEdits(value: unknown): Record<string, SongEdit> {
@@ -272,7 +286,7 @@ export async function getSongCollectionSummaries(): Promise<
   return summaries
 }
 
-export async function createSongCollection(
+async function createSongCollectionUnlocked(
   name: string,
   inputSongs: CopSong[] = []
 ): Promise<void> {
@@ -299,7 +313,7 @@ export async function createSongCollection(
   ])
 }
 
-export async function importSongCollection(text: string): Promise<void> {
+async function importSongCollectionUnlocked(text: string): Promise<void> {
   let value: unknown
   try {
     value = JSON.parse(text) as unknown
@@ -318,10 +332,10 @@ export async function importSongCollection(text: string): Promise<void> {
   ) {
     throw new Error("This is not a supported song collection file.")
   }
-  await createSongCollection(data.name, data.songs)
+  await createSongCollectionUnlocked(data.name, data.songs)
 }
 
-export async function setSongCollectionEnabled(
+async function setSongCollectionEnabledUnlocked(
   id: string,
   enabled: boolean
 ): Promise<void> {
@@ -338,7 +352,7 @@ export async function setSongCollectionEnabled(
   )
 }
 
-export async function removeSongCollection(id: string): Promise<void> {
+async function removeSongCollectionUnlocked(id: string): Promise<void> {
   const collections = await loadSongCollections()
   const collection = collections.find((item) => item.id === id)
   if (!collection) throw new Error("Song collection not found.")
@@ -365,7 +379,7 @@ function applySongEdits(
 }
 
 /** Adds a song the operator typed or pasted, and returns it. */
-export async function createCustomSong(
+async function createCustomSongUnlocked(
   title: string,
   lyrics: string,
   collectionId?: string
@@ -415,7 +429,7 @@ export async function createCustomSong(
 }
 
 /** Saves new title and lyrics for any song and returns the updated song. */
-export async function updateSong(
+async function updateSongUnlocked(
   song: CopSong,
   title: string,
   lyrics: string
@@ -435,13 +449,13 @@ export async function updateSong(
 }
 
 /** Drops the operator's edits so a built-in or imported song reads as shipped. */
-export async function resetSongEdits(songId: string): Promise<void> {
+async function resetSongEditsUnlocked(songId: string): Promise<void> {
   const edits = await loadSongEdits()
   delete edits[songId]
   await writeLibraryValue(SONG_EDITS_KEY, edits)
 }
 
-export async function deleteCustomSong(songId: string): Promise<void> {
+async function deleteCustomSongUnlocked(songId: string): Promise<void> {
   const collections = await loadSongCollections()
   if (
     collections.some((item) =>
@@ -457,7 +471,7 @@ export async function deleteCustomSong(songId: string): Promise<void> {
         ),
       }))
     )
-    await resetSongEdits(songId)
+    await resetSongEditsUnlocked(songId)
     return
   }
   const songs = await loadCustomSongs()
@@ -503,3 +517,16 @@ export async function loadAllSongs(): Promise<CopSong[]> {
   inflight = request
   return request
 }
+
+export const saveEasyWorshipSongs = serialized(saveEasyWorshipSongsUnlocked)
+export const removeEasyWorshipSongs = serialized(removeEasyWorshipSongsUnlocked)
+export const createSongCollection = serialized(createSongCollectionUnlocked)
+export const importSongCollection = serialized(importSongCollectionUnlocked)
+export const setSongCollectionEnabled = serialized(
+  setSongCollectionEnabledUnlocked
+)
+export const removeSongCollection = serialized(removeSongCollectionUnlocked)
+export const createCustomSong = serialized(createCustomSongUnlocked)
+export const updateSong = serialized(updateSongUnlocked)
+export const resetSongEdits = serialized(resetSongEditsUnlocked)
+export const deleteCustomSong = serialized(deleteCustomSongUnlocked)

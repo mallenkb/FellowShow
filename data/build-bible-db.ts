@@ -5,11 +5,17 @@
  */
 
 import { Database } from "bun:sqlite"
-import { readFileSync, unlinkSync } from "node:fs"
-import { join } from "node:path"
+import { mkdirSync, readFileSync, renameSync, rmSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
 
 const DATA_DIR = import.meta.dir
-const DB_PATH = join(DATA_DIR, "fellowshow.db")
+// FELLOWSHOW_BIBLE_DB_PATH builds somewhere other than the development
+// database. The build writes a .partial file and replaces the destination
+// only after it succeeds, so a failed build never removes the old file.
+const DB_PATH = process.env.FELLOWSHOW_BIBLE_DB_PATH
+  ? resolve(process.env.FELLOWSHOW_BIBLE_DB_PATH)
+  : join(DATA_DIR, "fellowshow.db")
+const BUILD_PATH = `${DB_PATH}.partial`
 const SCHEMA_PATH = join(DATA_DIR, "schema.sql")
 const SOURCES_DIR = join(DATA_DIR, "sources")
 const CROSS_REFS_PATH = join(DATA_DIR, "cross-refs", "cross_references.txt")
@@ -302,14 +308,12 @@ const TRANSLATIONS_META: Array<{
 function main() {
   console.log("\n🔨 Building fellowshow.db...\n")
 
-  // Remove existing DB
-  try {
-    unlinkSync(DB_PATH)
-  } catch {
-    // No existing database to remove.
+  mkdirSync(dirname(DB_PATH), { recursive: true })
+  for (const suffix of ["", "-wal", "-shm"]) {
+    rmSync(`${BUILD_PATH}${suffix}`, { force: true })
   }
 
-  const db = new Database(DB_PATH, { create: true })
+  const db = new Database(BUILD_PATH, { create: true })
 
   // Create schema — execute each statement individually for FTS5 compatibility
   const schema = readFileSync(SCHEMA_PATH, "utf-8")
@@ -575,9 +579,9 @@ function main() {
   console.log(`   ${transTotal.c} translations`)
   console.log(`   ${verseTotal.c.toLocaleString()} verses`)
   console.log(`   ${crossTotal.c.toLocaleString()} cross-references`)
-  console.log(`   📁 ${DB_PATH}\n`)
-
   db.close()
+  renameSync(BUILD_PATH, DB_PATH)
+  console.log(`   📁 ${DB_PATH}\n`)
 }
 
 main()

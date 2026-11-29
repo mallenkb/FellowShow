@@ -136,6 +136,7 @@ pub fn run() {
             commands::stt::test_groq_connection,
             commands::stt::start_transcription,
             commands::stt::stop_transcription,
+            commands::stt::set_transcript_diagnostics,
             commands::cloud_speech_models::list_cloud_transcription_models,
             commands::model_download_cancel::cancel_transcription_model_download,
             commands::local_speech_models::list_local_speech_models,
@@ -173,6 +174,7 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager;
 
+            commands::sermon_audio::recover_interrupted_audio(app.handle());
             let app_data = app.path().app_data_dir().ok();
             let resources = app.path().resource_dir().ok();
             let dev_root = semantic_assets::development_root();

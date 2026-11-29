@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,6 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::Sender;
 
+use crate::device::{find_saved_input, SavedInput};
 use crate::error::AudioError;
 use crate::types::{AudioConfig, AudioFrame};
 
@@ -16,21 +17,26 @@ pub struct RecordingFrame {
     pub ended_at_ms: u64,
 }
 
+/// Called from the audio thread when the input device goes away mid-stream.
+pub type StreamErrorHandler = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Hands microphone frames to the recording writer without blocking capture.
+///
+/// A full queue drops that one frame and counts it. Later frames are sent as
+/// soon as the writer has room again, so one slow moment never ends the
+/// recording. The writer reads the counter to mark where audio was missed.
 #[derive(Clone)]
 pub struct RecordingSink {
     sender: Sender<RecordingFrame>,
-    failed: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl RecordingSink {
-    pub fn new(sender: Sender<RecordingFrame>, failed: Arc<AtomicBool>) -> Self {
-        Self { sender, failed }
+    pub fn new(sender: Sender<RecordingFrame>, dropped: Arc<AtomicU64>) -> Self {
+        Self { sender, dropped }
     }
 
     fn send(&self, samples: &[i16], sample_rate: u32, ended_at_ms: u64) {
-        if self.failed.load(Ordering::Relaxed) {
-            return;
-        }
         if self
             .sender
             .try_send(RecordingFrame {
@@ -40,7 +46,7 @@ impl RecordingSink {
             })
             .is_err()
         {
-            self.failed.store(true, Ordering::Release);
+            self.dropped.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -81,6 +87,7 @@ pub fn start(
     config: AudioConfig,
     sender: Sender<AudioFrame>,
     recording: Option<RecordingSink>,
+    on_error: Option<StreamErrorHandler>,
 ) -> Result<AudioCapture, AudioError> {
     let host = cpal::default_host();
 
@@ -89,28 +96,33 @@ pub fn start(
 
     let device = match &config.device_id {
         Some(id) if !id.is_empty() => {
-            let mut found = None;
             let input_devices = host.input_devices().map_err(|e| {
                 AudioError::StreamError(format!("Failed to enumerate devices: {e}"))
             })?;
-            for d in input_devices {
-                if let Ok(description) = d.description() {
-                    let name = description.name();
-                    log::info!("[AUDIO]   Available device: '{name}'");
-                    if name == id {
-                        log::info!("[AUDIO]   ✓ MATCH: '{name}'");
-                        found = Some(d);
-                        break;
-                    }
+            let candidates = input_devices.map(|device| {
+                let device_id = device.id().ok().map(|id| id.to_string());
+                let name = device
+                    .description()
+                    .map(|description| description.name().to_owned())
+                    .unwrap_or_default();
+                (device_id, name, device)
+            });
+            // Never record from a different input than the operator chose.
+            match find_saved_input(id, candidates) {
+                SavedInput::Found(device) => {
+                    log::info!("[AUDIO] Using requested device: '{id}'");
+                    device
                 }
-            }
-            if let Some(d) = found {
-                log::info!("[AUDIO] Using requested device: '{id}'");
-                d
-            } else {
-                log::warn!("[AUDIO] Device '{id}' not found! Falling back to default.");
-                host.default_input_device()
-                    .ok_or(AudioError::NoInputDevices)?
+                SavedInput::Missing => {
+                    return Err(AudioError::DeviceNotFound(
+                        "The selected microphone is not connected. Reconnect it, or choose another input in Settings > Audio.".into(),
+                    ));
+                }
+                SavedInput::Ambiguous => {
+                    return Err(AudioError::DeviceNotFound(
+                        "More than one microphone has the saved name. Choose the input again in Settings > Audio.".into(),
+                    ));
+                }
             }
         }
         _ => {
@@ -144,8 +156,19 @@ pub fn start(
         "[AUDIO] Input config: sample_rate={source_sample_rate}, channels={source_channels}, format={sample_format:?}, target_sample_rate={target_sample_rate}, gain={gain}"
     );
 
-    let err_fn = |err: cpal::Error| {
-        log::error!("Audio stream error: {err}");
+    let make_err_fn = || {
+        let on_error = on_error.clone();
+        move |err: cpal::Error| {
+            log::error!("Audio stream error: {err}");
+            if err.kind() == cpal::ErrorKind::DeviceNotAvailable {
+                if let Some(on_error) = &on_error {
+                    on_error(
+                        "The microphone was disconnected, so no audio is being captured or recorded. Reconnect it, or choose another input in Settings > Audio, then stop and start listening again."
+                            .into(),
+                    );
+                }
+            }
+        }
     };
 
     let stream = match sample_format {
@@ -165,7 +188,7 @@ pub fn start(
                         recording.as_ref(),
                     );
                 },
-                err_fn,
+                make_err_fn(),
                 None,
             )
         }
@@ -197,7 +220,7 @@ pub fn start(
                         recording.as_ref(),
                     );
                 },
-                err_fn,
+                make_err_fn(),
                 None,
             )
         }
@@ -226,7 +249,7 @@ pub fn start(
                         recording.as_ref(),
                     );
                 },
-                err_fn,
+                make_err_fn(),
                 None,
             )
         }

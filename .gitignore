@@ -77,3 +77,6 @@ ghs.json
 tmp/lo-*/
 tmp/windows-document-test.*
 tmp/word-com-test.pdf
+
+# Metadata-only release catalog staged by prepare:release-bible
+data/release/

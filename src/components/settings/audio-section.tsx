@@ -22,6 +22,14 @@ export function AudioSection() {
       setLoading(true)
       const result = await invoke("get_audio_devices")
       setDevices(result)
+      // Selections saved before device IDs stored the device name. Move a
+      // name that matches exactly one input to that input's ID.
+      const saved = useSettingsStore.getState().audioDeviceId
+      if (saved && !result.some((device) => device.id === saved)) {
+        const named = result.filter((device) => device.name === saved)
+        if (named.length === 1)
+          useSettingsStore.getState().setAudioDeviceId(named[0].id)
+      }
     } catch {
       // Tauri command may not be available during dev
       setDevices([])
@@ -33,6 +41,11 @@ export function AudioSection() {
   useEffect(() => {
     void loadDevices()
   }, [loadDevices])
+
+  const savedInputMissing =
+    !loading &&
+    audioDeviceId !== null &&
+    !devices.some((device) => device.id === audioDeviceId)
 
   // gain is 0.0-2.0 in store, display as 0-100%
   const gainPercent = Math.round((gain / 2.0) * 100)
@@ -67,9 +80,16 @@ export function AudioSection() {
               ))}
             </SelectContent>
           </Select>
-          <p className="text-xs text-muted-foreground">
-            System default follows your device settings.
-          </p>
+          {savedInputMissing ? (
+            <p role="status" className="text-xs text-destructive">
+              The saved input is not connected, or more than one input has its
+              name. Choose an input before you start listening.
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              System default follows your device settings.
+            </p>
+          )}
         </div>
 
         {/* Input gain */}

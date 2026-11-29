@@ -18,6 +18,7 @@ import {
   type SessionDetails,
 } from "./session-details-dialog"
 import { flushSermonSessions, useSermonStore } from "@/stores/sermon-store"
+import { PendingAudioCleanupNotice } from "@/components/home/pending-audio-cleanup-notice"
 import { useTranscriptStore } from "@/stores/transcript-store"
 import { useAppNavigationStore } from "@/stores/app-navigation-store"
 import { resumeSermon } from "@/lib/sermon-actions"
@@ -213,6 +214,7 @@ export function StartScreen() {
             </Button>
           </div>
         ) : null}
+        <PendingAudioCleanupNotice />
         {session ? (
           <SessionReturnCard
             key={session.id}

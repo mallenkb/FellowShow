@@ -39,11 +39,18 @@ export function stageVerse(verse: Verse): void {
  * itself, so it never replaces anything the operator put there.
  */
 export function stageVerseInBackground(verse: Verse): void {
+  stageRenderDataInBackground(
+    toVerseRenderData(verse, activeTranslationAbbreviation())
+  )
+}
+
+/** Background staging for render data the caller already built. */
+export function stageRenderDataInBackground(renderData: VerseRenderData): void {
   const { previewVerse } = useBroadcastStore.getState()
   if (previewVerse && previewVerse !== backgroundStaged) return
   backgroundStagingDepth += 1
   try {
-    stageVerse(verse)
+    useBroadcastStore.getState().setPreviewOutput(renderData)
     backgroundStaged = useBroadcastStore.getState().previewVerse
   } finally {
     backgroundStagingDepth -= 1

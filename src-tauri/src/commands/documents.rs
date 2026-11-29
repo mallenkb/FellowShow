@@ -465,17 +465,9 @@ fn microsoft_office_application(extension: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn convert_with_microsoft_office(
-    path: &Path,
-    extension: &str,
-) -> Result<Vec<u8>, DocumentImportError> {
-    let application =
-        microsoft_office_application(extension).ok_or(DocumentImportError::Unsupported)?;
-    let workspace = ConversionWorkspace::create()?;
-    let output_path = workspace.output_dir().join("converted.pdf");
-    let script_path = workspace.root.join("convert.ps1");
-    let script = r#"
+/// Converts one file to PDF through Office automation with macros disabled.
+#[cfg(any(target_os = "windows", test))]
+const OFFICE_CONVERSION_SCRIPT: &str = r#"
 param([string]$Application, [string]$InputPath, [string]$OutputPath)
 $ErrorActionPreference = 'Stop'
 $app = $null
@@ -483,6 +475,12 @@ $document = $null
 try {
   $app = New-Object -ComObject $Application
   $app.Visible = $false
+  # Programmatic opens enable macros by default. Force-disable them and
+  # confirm the setting took effect before any file is opened.
+  $app.AutomationSecurity = 3
+  if ($app.AutomationSecurity -ne 3) {
+    throw "Could not disable macros in $Application."
+  }
   switch ($Application) {
     'Word.Application' {
       $app.DisplayAlerts = 0
@@ -495,6 +493,7 @@ try {
     }
     'Excel.Application' {
       $app.DisplayAlerts = $false
+      $app.EnableEvents = $false
       $document = $app.Workbooks.Open($InputPath, 0, $true)
       $document.ExportAsFixedFormat(0, $OutputPath)
     }
@@ -511,6 +510,18 @@ try {
   [GC]::WaitForPendingFinalizers()
 }
 "#;
+
+#[cfg(target_os = "windows")]
+fn convert_with_microsoft_office(
+    path: &Path,
+    extension: &str,
+) -> Result<Vec<u8>, DocumentImportError> {
+    let application =
+        microsoft_office_application(extension).ok_or(DocumentImportError::Unsupported)?;
+    let workspace = ConversionWorkspace::create()?;
+    let output_path = workspace.output_dir().join("converted.pdf");
+    let script_path = workspace.root.join("convert.ps1");
+    let script = OFFICE_CONVERSION_SCRIPT;
     fs::write(&script_path, script).map_err(DocumentImportError::Workspace)?;
 
     let mut command = Command::new("powershell.exe");
@@ -550,8 +561,27 @@ try {
 mod tests {
     use super::{
         libreoffice_candidates, microsoft_office_application, prepare_document,
-        validate_office_format,
+        validate_office_format, OFFICE_CONVERSION_SCRIPT,
     };
+
+    #[test]
+    fn office_fallback_disables_macros_before_opening() {
+        let script = OFFICE_CONVERSION_SCRIPT;
+        let disable = script
+            .find("$app.AutomationSecurity = 3")
+            .expect("script disables macros");
+        let check = script
+            .find("$app.AutomationSecurity -ne 3")
+            .expect("script checks the setting");
+        for open in [
+            ".Documents.Open(",
+            ".Presentations.Open(",
+            ".Workbooks.Open(",
+        ] {
+            let index = script.find(open).expect("script opens the file");
+            assert!(disable < check && check < index);
+        }
+    }
     use std::fs;
     use std::path::{Path, PathBuf};
 

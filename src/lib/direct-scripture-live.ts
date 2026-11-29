@@ -2,7 +2,11 @@ import { toast } from "sonner"
 import { bibleActions } from "@/hooks/use-bible"
 import { toVerseRenderData } from "@/hooks/use-broadcast"
 import { invoke } from "@/lib/ipc"
-import { activeTranslationAbbreviation } from "@/lib/preview-staging"
+import { claimAutoTake } from "@/lib/auto-take-policy"
+import {
+  activeTranslationAbbreviation,
+  stageRenderDataInBackground,
+} from "@/lib/preview-staging"
 import {
   useBibleStore,
   useBroadcastStore,
@@ -79,6 +83,10 @@ export function presentDirectDetection(
       ? expectedTranslationId
       : (detection.translation_id ?? expectedTranslationId)
 
+  // Decide once per detection, so the follow-up that fills in resolved verse
+  // text does not count as a second take against the cooldown.
+  let mayTake: boolean | null = null
+
   const present = (verse: Verse) => {
     const translation =
       useBibleStore
@@ -96,7 +104,9 @@ export function presentDirectDetection(
       chapter: verse.chapter,
       verse: verse.verse,
     })
-    broadcast.presentOnLive(renderData, "preview")
+    mayTake ??= claimAutoTake(detection.confidence)
+    if (mayTake) broadcast.presentOnLive(renderData, "preview")
+    else stageRenderDataInBackground(renderData)
   }
 
   const hasText = detection.verse_text.trim().length > 0

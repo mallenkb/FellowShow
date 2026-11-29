@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../data/fellowshow.db": null,
+      "../data/release/fellowshow.db": "fellowshow.db",
+      "../vendor/document-converter/runtime/": "document-converter/"
+    }
+  }
+}

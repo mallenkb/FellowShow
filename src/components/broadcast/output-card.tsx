@@ -121,7 +121,7 @@ export function OutputCard({
   }
 
   const handleRemove = async () => {
-    await stopOutput(output)
+    if (!(await stopOutput(output))) return
     useOutputRuntimeStore.getState().removeRuntime(output.id)
     useBroadcastStore.getState().removeOutput(output.id)
   }

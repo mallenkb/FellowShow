@@ -3,7 +3,7 @@ use thiserror::Error;
 #[non_exhaustive]
 #[derive(Error, Debug, Clone)]
 pub enum AudioError {
-    #[error("device not found: {0}")]
+    #[error("{0}")]
     DeviceNotFound(String),
 
     #[error("no input devices available")]

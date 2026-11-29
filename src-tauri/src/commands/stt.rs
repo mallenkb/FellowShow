@@ -83,6 +83,55 @@ fn finish_transcription_session(app: &AppHandle, session_id: u64, finished: &tok
 }
 
 /// Truncate a string to at most `max_bytes`, snapping to a valid UTF-8 char boundary.
+/// Transcript excerpts appear in logs only inside an operator-started window
+/// that ends on its own. The value is the Unix time in ms when it ends.
+static TRANSCRIPT_DIAGNOSTICS_UNTIL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const MAX_TRANSCRIPT_DIAGNOSTICS_MINUTES: u64 = 60;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// A log-safe description of spoken text: its length, plus an excerpt only
+/// while transcript diagnostics are on.
+fn transcript_for_log(transcript: &str, max_bytes: usize) -> String {
+    if unix_ms() < TRANSCRIPT_DIAGNOSTICS_UNTIL.load(Ordering::Relaxed) {
+        format!(
+            "{:?} ({} chars)",
+            truncate_safe(transcript, max_bytes),
+            transcript.len()
+        )
+    } else {
+        format!("{} chars", transcript.len())
+    }
+}
+
+/// Turns transcript excerpts in logs on for up to an hour, or off with 0.
+/// Returns when the window ends, in Unix ms, or 0 when it is off.
+#[tauri::command]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Tauri commands return Result at the IPC boundary"
+)]
+pub fn set_transcript_diagnostics(minutes: u64) -> Result<u64, String> {
+    let until = if minutes == 0 {
+        0
+    } else {
+        unix_ms() + minutes.min(MAX_TRANSCRIPT_DIAGNOSTICS_MINUTES) * 60_000
+    };
+    TRANSCRIPT_DIAGNOSTICS_UNTIL.store(until, Ordering::Relaxed);
+    log::info!(
+        "[DIAG] Transcript diagnostics {}",
+        if until == 0 { "off" } else { "on" }
+    );
+    Ok(until)
+}
+
 fn truncate_safe(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -428,16 +477,28 @@ pub async fn start_transcription(
             };
 
             // Start capture on THIS thread — AudioCapture stays here.
-            let capture = match fellowshow_audio::capture::start(config, audio_tx, recording) {
-                Ok(c) => c,
-                Err(e) => {
-                    let message = format!("Failed to start audio capture: {e}");
-                    log::error!("{message}");
-                    let _ = fan_app.emit("stt_error", message);
-                    fan_cancelled.store(true, Ordering::SeqCst);
-                    return;
-                }
-            };
+            let error_app = fan_app.clone();
+            let on_error: fellowshow_audio::capture::StreamErrorHandler =
+                Arc::new(move |message: String| {
+                    let _ = error_app.emit("stt_error", message);
+                });
+            let capture =
+                match fellowshow_audio::capture::start(config, audio_tx, recording, Some(on_error))
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let message = match &e {
+                            fellowshow_audio::error::AudioError::DeviceNotFound(detail) => {
+                                detail.clone()
+                            }
+                            _ => format!("Failed to start audio capture: {e}"),
+                        };
+                        log::error!("{message}");
+                        let _ = fan_app.emit("stt_error", message);
+                        fan_cancelled.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                };
 
             log::info!("Audio capture started on fanout thread");
 
@@ -820,9 +881,9 @@ pub async fn start_transcription(
                         }
 
                         log::debug!(
-                            "[EVT] Final processed in {:?} ({:?})",
+                            "[EVT] Final processed in {:?} ({} chars)",
                             t0.elapsed(),
-                            truncate_safe(&transcript, 40)
+                            transcript.len()
                         );
                     }
                 }
@@ -987,10 +1048,11 @@ fn run_direct_detection(app: &AppHandle, transcript: &str) -> bool {
     }
     drop(app_state);
     let _ = app.emit("verse_detections", &results);
+    // Logs record timings and sizes only. Spoken words stay out of them.
     log::info!(
-        "[DET-DIRECT] Detection took {:?} for {:?}",
+        "[DET-DIRECT] Detection took {:?} for {}",
         t0.elapsed(),
-        truncate_safe(transcript, 50)
+        transcript_for_log(transcript, 50)
     );
     has_high_confidence
 }
@@ -1001,8 +1063,8 @@ fn run_direct_detection(app: &AppHandle, transcript: &str) -> bool {
 fn run_semantic_detection(app: &AppHandle, transcript: &str) {
     let t0 = std::time::Instant::now();
     log::info!(
-        "[DET-SEMANTIC] Running on: {:?}",
-        truncate_safe(transcript, 80)
+        "[DET-SEMANTIC] Running on {}",
+        transcript_for_log(transcript, 80)
     );
 
     // FTS5 BM25 phrase search (~5ms)
@@ -1304,7 +1366,7 @@ fn check_reading_mode(app: &AppHandle, transcript: &str, direct_found: bool) -> 
             if !rm.is_active() && !rm.has_verses() {
                 None
             } else {
-                log::info!("[READING] Checking chapter command for: {transcript:?}");
+                log::info!("[READING] Checking chapter command");
                 rm.check_chapter_command(transcript)
             }
         };

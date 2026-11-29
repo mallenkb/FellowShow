@@ -174,18 +174,27 @@ export function OutputsMultiviewPanel({
     if (!output) return
 
     setPendingId(output.id)
-    void stopOutput(output).finally(() => {
-      useOutputRuntimeStore.getState().removeRuntime(output.id)
-      if (output.id === "main") {
-        useBroadcastStore.getState().updateOutput(output.id, {
-          monitorIndex: null,
-        })
-      } else {
-        useBroadcastStore.getState().removeOutput(output.id)
-      }
-      setPendingId(null)
-      setRemoveOutputId(null)
-    })
+    void stopOutput(output)
+      .then((stopped) => {
+        // A failed stop keeps the output and its controls so the operator
+        // can retry while it may still be showing content.
+        if (!stopped) return
+        useOutputRuntimeStore.getState().removeRuntime(output.id)
+        if (output.id === "main") {
+          useBroadcastStore.getState().updateOutput(output.id, {
+            monitorIndex: null,
+          })
+        } else {
+          useBroadcastStore.getState().removeOutput(output.id)
+        }
+        setRemoveOutputId(null)
+      })
+      .catch((error: unknown) => {
+        console.error(`Failed to remove ${output.name}`, error)
+      })
+      .finally(() => {
+        setPendingId(null)
+      })
   }
 
   const removeCandidate =
